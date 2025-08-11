@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Tiny Wheels — vs Robots (HTML)</title>
+<style>
+  html,body { height:100%; margin:0; font-family:Inter,system-ui,Segoe UI,Arial; background:#0a0a0f; color:#eaeaea; -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale;}
+  #game-wrap { display:flex; height:100vh; align-items:center; justify-content:center; gap:16px; padding:12px; box-sizing:border-box;}
+  canvas { background:#071021; border-radius:8px; box-shadow:0 8px 30px rgba(0,0,0,.6); max-width:100%; height:auto; }
+  .ui { width:320px; max-width:30vw; min-width:220px; }
+  .panel { background:linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01)); padding:12px; border-radius:8px; border:1px solid rgba(255,255,255,0.04); }
+  h1 { margin:0 0 8px 0; font-size:18px; }
+  p { margin:8px 0; color:#bfc9d9; font-size:13px; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
+  .stat { background:rgba(255,255,255,0.02); padding:8px; border-radius:6px; font-size:13px; }
+  .controls { font-size:13px; margin-top:8px; color:#cbd6ea; }
+  .btn { margin-top:8px; padding:8px 10px; background:#0f6; color:#022; border-radius:6px; border:none; cursor:pointer; font-weight:600; }
+  footer { margin-top:12px; color:#97a3bf; font-size:12px; }
+  .leader { margin-top:10px; font-size:14px; }
+  .small { font-size:12px; color:#9fb0d9; }
+</style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="c" width="980" height="640"></canvas>
+  <div class="ui">
+    <div class="panel">
+      <h1>Tiny Wheels — Robots</h1>
+      <p>Race around a short procedural track. Play against 3 robots. Press <b>R</b> to regenerate the track.</p>
+      <div class="stats" id="statbox">
+        <div class="stat"><div class="small">Lap</div><div id="lap">0 / 3</div></div>
+        <div class="stat"><div class="small">Position</div><div id="pos">—</div></div>
+        <div class="stat"><div class="small">Speed</div><div id="spd">0.0</div></div>
+        <div class="stat"><div class="small">Time</div><div id="time">0.00s</div></div>
+      </div>
+
+      <div class="leader" id="leaderboard">
+        <div class="small">Leaderboard</div>
+        <ol id="leaders"></ol>
+      </div>
+
+      <div class="controls">
+        Controls: <br>
+        <span class="small">W / ↑ accelerate • S / ↓ brake • A / ← D / → steer • R restart</span>
+      </div>
+      <button class="btn" id="regen">Regenerate Track</button>
+      <footer>Made with HTML5 Canvas — top-down car physics & waypoint AI</footer>
+    </div>
+  </div>
+</div>
+
+<script>
+/*
+Tiny Wheels — top-down micro racing with robot opponents
+Single-file, minimal dependencies.
+
+Design decisions:
+- Track: generated as jittered circle of N control points, smoothed into a loop.
+- Road rendered by drawing center polyline and stroking wide line + inner/outer boundaries.
+- Cars: simple top-down physics:
+    position, angle, velocity, angular velocity.
+    throttle increases forward velocity, steering applies rotation scaled by speed.
+- Bots: follow waypoints (track control points subdivided), aim at next point,
+  speed modulated based on turn tightness and random "skill".
+- Laps: cross a checkpoint line; lap count up to LAP_TARGET.
+*/
+
+// ------------- Config -------------
+const CANVAS_W = 980, CANVAS_H = 640;
+const TRACK_POINTS = 12;          // coarse control points
+const TRACK_JITTER = 0.35;       // jitter relative to radius
+const TRACK_RADIUS = Math.min(CANVAS_W, CANVAS_H) * 0.36;
+const SUBDIV_PER_SEG = 6;        // finer waypoints per segment
+const ROAD_WIDTH = 56;
+const LAP_TARGET = 3;
+const NUM_BOTS = 3;
+const DT = 1/60;
+
+// colors
+const color = {
+  grass: "#0b1a14",
+  road: "#2a2f36",
+  shoulder: "#1f2428",
+  center: "#ffd866",
+  player: "#48c774",
+  bot1: "#ff6b6b",
+  bot2: "#4d9cff",
+  bot3: "#ffd166",
+  hud: "#e6eefc"
+};
+
+// ------------- Helpers -------------
+function randRange(a,b){ return a + Math.random()*(b-a); }
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+function lerp(a,b,t){ return a + (b-a)*t; }
+function dist(ax,ay,bx,by){ return Math.hypot(bx-ax, by-ay); }
+function angleNormalize(a){ while(a <= -Math.PI) a += Math.PI*2; while(a > Math.PI) a -= Math.PI*2; return a; }
+function angleDiff(a,b){ // smallest from a -> b
+  let d = angleNormalize(b - a); return d;
+}
+
+// ------------- Canvas setup -------------
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+canvas.width = CANVAS_W; canvas.height = CANVAS_H;
+
+// ------------- Game State -------------
+let track = null;
+let waypoints = [];
+let startLine = null;
+let entities = []; // player + bots
+let keys = {};
+let elapsed = 0;
+let raceStarted = false;
+let raceFinished = false;
+let finishedOrder = [];
+
+// ------------- UI elements -------------
+const elLap = document.getElementById('lap');
+const elPos = document.getElementById('pos');
+const elSpd = document.getElementById('spd');
+const elTime = document.getElementById('time');
+const leaders = document.getElementById('leaders');
+document.getElementById('regen').onclick = () => initGame();
+
+// ------------- Input -------------
+window.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  // Restart
+  if (e.key.toLowerCase() === 'r') { initGame(); }
+});
+window.addEventListener('keyup', e => {
+  keys[e.key.toLowerCase()] = false;
+});
+
+// ------------- Track generation -------------
+function generateTrack(cx,cy, radius, points){
+  // Create jittered radial points, then smooth with Catmull-Rom-ish approach,
+  // and produce a center polyline.
+  const ctrl = [];
+  for (let i=0;i<points;i++){
+    const a = (i/points) * Math.PI*2;
+    const jitter = 1 + (Math.random()*2-1)*TRACK_JITTER;
+    const r = radius * jitter;
+    ctrl.push({x: cx + Math.cos(a)*r, y: cy + Math.sin(a)*r, a});
+  }
+
+  // subdivide each segment
+  const centerline = [];
+  for (let i=0;i<points;i++){
+    const a = ctrl[i];
+    const b = ctrl[(i+1)%points];
+    for (let s=0;s<SUBDIV_PER_SEG;s++){
+      const t = s / SUBDIV_PER_SEG;
+      // simple linear interp then slight smoothing by neighboring points
+      const nx = lerp(a.x,b.x,t);
+      const ny = lerp(a.y,b.y,t);
+      centerline.push({x:nx, y:ny});
+    }
+  }
+
+  // ensure closed and smooth: add last point
+  centerline.push({x:centerline[0].x, y:centerline[0].y});
+  return centerline;
+}
+
+function buildWaypointsFromCenter(centerline){
+  // pick a waypoint every n pixels along centerline (using segment lengths)
+  const wps = [];
+  const spacing = 80; // target spacing between waypoints
+  let acc = 0;
+  for (let i=0;i<centerline.length-1;i++){
+    const a = centerline[i], b = centerline[i+1];
+    const d = dist(a.x,a.y,b.x,b.y);
+    acc += d;
+    if (acc >= spacing){
+      acc = 0;
+      wps.push({x:b.x, y:b.y, idx:i+1});
+    }
+  }
+  // Guarantee closure
+  if (wps.length < 8){
+    // fallback: take every Nth point
+    wps.length = 0;
+    const step = Math.max(3, Math.floor(centerline.length/10));
+    for (let i=0;i<centerline.length-1;i+=step) wps.push({x:centerline[i].x, y:centerline[i].y, idx:i});
+  }
+  return wps;
+}
+
+function estimateRoadOffset(centerline, index, width){
+  // approximate left/right boundary by sampling normal of tangent
+  const prev = centerline[(index-1+centerline.length)%centerline.length];
+  const next = centerline[(index+1)%centerline.length];
+  const tx = next.x - prev.x;
+  const ty = next.y - prev.y;
+  const len = Math.hypot(tx,ty) || 1;
+  const nx = -ty / len; // normal
+  const ny = tx / len;
+  return {left: {x:centerline[index].x + nx*width/2, y:centerline[index].y + ny*width/2},
+          right:{x:centerline[index].x - nx*width/2, y:centerline[index].y - ny*width/2}};
+}
+
+// ------------- Entities (cars) -------------
+function createCar(x,y,angle,colorName,name,isPlayer=false,skill=0.9){
+  return {
+    x,y, angle,
+    vx:0, vy:0, speed:0, angVel:0,
+    width:20, length:36,
+    color: colorName,
+    name: name,
+    isPlayer: !!isPlayer,
+    currentWP:0,
+    laps:0,
+    lastCrossIdx: null,
+    finished:false,
+    finishTime: null,
+    skill: skill // for bots
+  };
+}
+
+// ------------- Initialization -------------
+function initGame(){
+  elapsed = 0;
+  raceStarted = true;
+  raceFinished = false;
+  finishedOrder = [];
+  entities = [];
+
+  const cx = CANVAS_W/2, cy = CANVAS_H/2;
+  const centerline = generateTrack(cx,cy,TRACK_RADIUS, TRACK_POINTS);
+  track = {center: centerline};
+  waypoints = buildWaypointsFromCenter(centerline);
+
+  // start line between waypoint 0 and last waypoint (simple)
+  startLine = {
+    a: {x: waypoints[0].x, y: waypoints[0].y},
+    b: {x: waypoints[1 % waypoints.length].x, y: waypoints[1 % waypoints.length].y}
+  };
+
+  // spawn player at near first waypoint, slightly offset
+  const spawn = waypoints[0];
+  const spawnAngle = Math.atan2(waypoints[1].y - spawn.y, waypoints[1].x - spawn.x);
+  entities.push(createCar(spawn.x - Math.cos(spawnAngle)*50, spawn.y - Math.sin(spawnAngle)*50, spawnAngle, color.player, "You", true, 1.0));
+
+  // bots with varied skills/colors
+  const botColors = [color.bot1, color.bot2, color.bot3];
+  for (let i=0;i<NUM_BOTS;i++){
+    const bpos = waypoints[0];
+    const angle = spawnAngle + (i+1)*0.15;
+    const skill = clamp(0.7 + Math.random()*0.4 - i*0.08, 0.5, 1.1);
+    entities.push(createCar(bpos.x - Math.cos(angle)*(70 + i*25), bpos.y - Math.sin(angle)*(70 + i*25), angle, botColors[i % botColors.length], "Bot"+(i+1), false, skill));
+  }
+
+  // reset UI
+  elLap.textContent = `1 / ${LAP_TARGET}`;
+  elPos.textContent = '1 / ' + entities.length;
+  elSpd.textContent = '0.0';
+  elTime.textContent = '0.00s';
+  leaders.innerHTML = '';
+}
+
+// ------------- Physics & AI -------------
+function updatePhysics(dt){
+  // Player control read
+  const player = entities[0];
+  const accInput = (keys['arrowup'] || keys['w']) ? 1 : ((keys['arrowdown'] || keys['s']) ? -0.5 : 0);
+  const steerLeft = (keys['arrowleft'] || keys['a']);
+  const steerRight = (keys['arrowright'] || keys['d']);
+
+  // update all entities
+  for (let i=0;i<entities.length;i++){
+    const e = entities[i];
+
+    // ---- control / AI throttle & steering ----
+    let throttle = 0, steer = 0;
+    if (e.isPlayer){
+      throttle = accInput;
+      if (steerLeft) steer = -1;
+      if (steerRight) steer = 1;
+      // small natural decel if no throttle
+      if (throttle === 0) e.speed *= 0.995;
+    } else {
+      // AI: aim at current waypoint
+      const wp = waypoints[e.currentWP % waypoints.length];
+      const angTo = Math.atan2(wp.y - e.y, wp.x - e.x);
+      const da = angleDiff(e.angle, angTo);
+      // steering: proportional to angle difference, scaled by skill
+      steer = clamp(-da * 2.0 * e.skill, -1, 1);
+      // speed target: reduce speed on tight turns
+      const turnSeverity = Math.abs(da);
+      const base = 2.8 * e.skill; // top speed multiplier
+      // if approaching turn, slow down depending on turn angle
+      const slowFactor = clamp(1.0 - (turnSeverity / (Math.PI*0.7)), 0.45, 1.0);
+      // also add a bit of randomness so bots differ
+      throttle = clamp(base * slowFactor + (Math.random()-0.5)*0.2, 0, 3);
+      // normalize to throttle - we will convert in acceleration below
+      throttle = throttle > 0.3 ? 1 : 0.6 * slowFactor;
+    }
+
+    // ---- apply physics ----
+    // acceleration model: forward acceleration along angle
+    const MAX_SPEED = e.isPlayer ? 350 : 320; // pixels/sec
+    const ACC = e.isPlayer ? 900 : 800; // acceleration
+    const BRAKE = 1600;
+    const drag = 0.98;
+
+    // convert current speed scalar
+    // speed stored in px/sec in e.speed
+    if (throttle > 0){
+      e.speed += (throttle * ACC) * dt;
+    } else if (throttle < 0){
+      e.speed -= (BRAKE) * dt;
+    } else {
+      // passive drag
+      e.speed *= drag;
+    }
+    // clamp
+    e.speed = clamp(e.speed, -80, MAX_SPEED);
+
+    // angular velocity influenced by steering and speed
+    const steerEffect = 3.0; // steering responsiveness
+    const speedFactor = Math.max(0.2, Math.abs(e.speed) / MAX_SPEED); // slower when low speed
+    const desiredAngVel = steer * steerEffect * speedFactor * (e.isPlayer ? 1.0 : e.skill);
+    // smooth
+    e.angVel = lerp(e.angVel, desiredAngVel, 0.18);
+    e.angle += e.angVel * dt;
+
+    // update position
+    e.x += Math.cos(e.angle) * e.speed * dt;
+    e.y += Math.sin(e.angle) * e.speed * dt;
+
+    // ---- waypoint management ----
+    if (!e.finished){
+      const curWP = waypoints[e.currentWP % waypoints.length];
+      if (dist(e.x,e.y, curWP.x,curWP.y) < 40){
+        e.currentWP = (e.currentWP + 1) % waypoints.length;
+        // if wrapper past index 0, maybe completed a lap
+        if (e.currentWP === 0){
+          e.laps += 1;
+          if (e.laps >= LAP_TARGET){
+            e.finished = true;
+            e.finishTime = elapsed;
+            finishedOrder.push({name: e.name, time: e.finishTime});
+            // mark overall finish
+            if (entities.every(z => z.finished)){
+              raceFinished = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // update elapsed time
+  elapsed += dt;
+}
+
+// ------------- Rendering -------------
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // background (grass)
+  ctx.fillStyle = color.grass;
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  // draw road: centerline polyline thick stroke using round caps
+  const center = track.center;
+  // draw road fill by drawing long stroke then overlaying shoulders
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.lineWidth = ROAD_WIDTH + 12;
+  ctx.strokeStyle = color.shoulder;
+  ctx.beginPath();
+  for (let i=0;i<center.length;i++){
+    const p = center[i];
+    if (i===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);
+  }
+  ctx.stroke();
+
+  ctx.lineWidth = ROAD_WIDTH;
+  ctx.strokeStyle = color.road;
+  ctx.beginPath();
+  for (let i=0;i<center.length;i++){
+    const p = center[i];
+    if (i===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);
+  }
+  ctx.stroke();
+
+  // centerline dashed
+  ctx.setLineDash([12, 12]);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = color.center;
+  ctx.beginPath();
+  for (let i=0;i<center.length;i++){
+    const p = center[i];
+    if (i===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // draw waypoints for debug (small circles)
+  for (let i=0;i<waypoints.length;i++){
+    const wp = waypoints[i];
+    ctx.beginPath(); ctx.fillStyle = i===0 ? '#fff' : 'rgba(255,255,255,0.06)'; ctx.arc(wp.x,wp.y,6,0,Math.PI*2); ctx.fill();
+  }
+
+  // draw start line
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(startLine.a.x, startLine.a.y);
+  ctx.lineTo(startLine.b.x, startLine.b.y);
+  ctx.stroke();
+
+  // draw cars sorted by y for simple occlusion (not necessary)
+  // For more accurate z-order, sort by laps+current waypoint
+  const sorted = entities.slice().sort((A,B)=>{
+    // more advanced: sort by laps (more laps first), then currentWP progress
+    const aProg = A.laps*1000 + (A.currentWP % waypoints.length);
+    const bProg = B.laps*1000 + (B.currentWP % waypoints.length);
+    return bProg - aProg;
+  });
+
+  // Draw cars
+  for (const e of entities){
+    drawCar(e);
+  }
+
+  // HUD overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.fillRect(12,12,200,72);
+  ctx.fillStyle = color.hud;
+  ctx.font = '13px system-ui';
+  ctx.fillText(`Time: ${elapsed.toFixed(2)}s`, 20, 32);
+  const p = entities[0];
+  ctx.fillText(`Lap: ${Math.min(p.laps+1, LAP_TARGET)} / ${LAP_TARGET}`, 20, 52);
+  ctx.fillText(`Speed: ${ (Math.max(0,p.speed)).toFixed(1) } px/s`, 20, 72);
+
+  // display on-side leaderboard
+  updateUI();
+}
+
+function drawCar(e){
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.rotate(e.angle);
+
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath();
+  ctx.ellipse(0, 6, e.length*0.6, e.width*0.6, 0,0,Math.PI*2);
+  ctx.fill();
+
+  // body
+  ctx.fillStyle = e.color;
+  ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+  ctx.lineWidth = 2;
+  roundRect(ctx, -e.length*0.5, -e.width*0.5, e.length, e.width, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  // windshield
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.fillRect(-e.length*0.15, -e.width*0.35, e.length*0.3, e.width*0.35);
+
+  // small name plate
+  ctx.fillStyle = 'rgba(255,255,255,0.1)';
+  ctx.font = '10px system-ui';
+  ctx.fillText(e.name, -e.length*0.45, -e.width*0.6);
+
+  ctx.restore();
+}
+
+function roundRect(ctx,x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+
+// ------------- UI update -------------
+function updateUI(){
+  const player = entities[0];
+  elLap.textContent = `${Math.min(player.laps+1, LAP_TARGET)} / ${LAP_TARGET}`;
+  // compute positions by progress (laps then waypoint)
+  const progress = entities.map((e, idx) => {
+    const prog = e.laps * waypoints.length + (e.currentWP % waypoints.length);
+    return {i:idx, prog, name:e.name, laps:e.laps, finished:e.finished};
+  });
+  progress.sort((a,b) => b.prog - a.prog);
+  const posIndex = progress.findIndex(p => p.i === 0);
+  elPos.textContent = `${posIndex+1} / ${entities.length}`;
+  elSpd.textContent = `${Math.max(0, player.speed).toFixed(1)} px/s`;
+  elTime.textContent = `${elapsed.toFixed(2)}s`;
+
+  // fill leaderboard element
+  leaders.innerHTML = '';
+  for (let i=0;i<progress.length;i++){
+    const p = progress[i];
+    const li = document.createElement('li');
+    li.style.marginBottom = '6px';
+    li.style.color = entities[p.i].color;
+    const txt = `${i+1}. ${p.name} ${entities[p.i].finished ? ` (FIN ${entities[p.i].finishTime.toFixed(2)}s)` : ''}`;
+    li.textContent = txt;
+    leaders.appendChild(li);
+  }
+
+  if (raceFinished){
+    // show final ordering
+    // if not all finished, show current results
+    // Could display a modal — for simplicity we append to top
+    if (!document.getElementById('finished-banner')){
+      const el = document.createElement('div');
+      el.id = 'finished-banner';
+      el.style.position = 'absolute';
+      el.style.left = '50%';
+      el.style.top = '8%';
+      el.style.transform = 'translateX(-50%)';
+      el.style.padding = '12px 20px';
+      el.style.background = 'rgba(0,0,0,0.6)';
+      el.style.color = '#fff';
+      el.style.borderRadius = '10px';
+      el.style.fontSize = '16px';
+      el.style.zIndex = 999;
+      el.textContent = 'Race finished! Press R to restart.';
+      document.body.appendChild(el);
+    }
+  } else {
+    const existing = document.getElementById('finished-banner');
+    if (existing) existing.remove();
+  }
+}
+
+// ------------- Game loop -------------
+let last = performance.now();
+function tick(now){
+  const dt = Math.min(0.033, (now - last)/1000);
+  last = now;
+
+  updatePhysics(dt);
+  draw();
+
+  requestAnimationFrame(tick);
+}
+
+// ------------- Kickoff -------------
+initGame();
+requestAnimationFrame(tick);
+
+</script>
+</body>
+</html>
